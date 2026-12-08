@@ -1,15 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:sip_ua/sip_ua.dart';
 
-/// Registration states exposed to the UI.
 enum SipRegistrationState { unregistered, registering, registered, failed }
 
-/// All the info the UI needs about the active call.
 class ActiveCall {
   ActiveCall({
     required this.call,
     required this.remoteIdentity,
     this.isOnHold = false,
+    this.isRemoteHeld = false,
     this.isMuted = false,
     this.isIncoming = false,
   });
@@ -17,188 +19,274 @@ class ActiveCall {
   final Call call;
   final String remoteIdentity;
   bool isOnHold;
+  bool isRemoteHeld;
   bool isMuted;
-  bool isIncoming;
+  final bool isIncoming;
 }
 
-/// Central SIP service. One instance kept alive for the app's lifetime.
-class SipService with ChangeNotifier implements SipUaHelperListener {
-  // ── Balatrix / Kamailio config ──────────────────────────────────────────
-  static const String _wsUrl = 'wss://demowlable.balatrix.com:7443';
-  static const String _sipDomain = 'demowlable.balatrix.com';
-  // ────────────────────────────────────────────────────────────────────────
+class SipRegistrationException implements Exception {
+  const SipRegistrationException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class MicrophonePermissionException implements Exception {
+  const MicrophonePermissionException();
+
+  @override
+  String toString() => 'Microphone access is required to make or answer calls.';
+}
+
+class SipService extends ChangeNotifier implements SipUaHelperListener {
+  SipService._() {
+    _helper.addSipUaHelperListener(this);
+  }
+
+  static final SipService _instance = SipService._();
+
+  factory SipService() => _instance;
+
+  static const String _webSocketUrl = 'wss://125whitelable.balatrix.com:7443';
+  static const String _sipDomain = '125whitelable.balatrix.com';
+  static const Duration _registrationTimeout = Duration(seconds: 15);
 
   final SIPUAHelper _helper = SIPUAHelper();
+  Completer<void>? _registrationCompleter;
 
-  SipRegistrationState _regState = SipRegistrationState.unregistered;
-  SipRegistrationState get registrationState => _regState;
+  SipRegistrationState _registrationState = SipRegistrationState.unregistered;
+  SipRegistrationState get registrationState => _registrationState;
 
   ActiveCall? _activeCall;
   ActiveCall? get activeCall => _activeCall;
 
-  bool get isRegistered => _regState == SipRegistrationState.registered;
-
   String? _extension;
   String? get extension => _extension;
 
-  // ── Lifecycle ────────────────────────────────────────────────────────────
+  bool get isRegistered =>
+      _registrationState == SipRegistrationState.registered;
 
-  /// Register with the Balatrix Kamailio server.
-  Future<void> register(String extension, String password) async {
+  Future<void> initAndLogin({
+    required String username,
+    required String password,
+  }) async {
+    final extension = username.trim();
+    if (extension.isEmpty || password.isEmpty) {
+      throw const SipRegistrationException(
+        'Enter both an extension and SIP password.',
+      );
+    }
+
+    if (_registrationCompleter != null) {
+      throw const SipRegistrationException(
+        'A SIP registration attempt is already in progress.',
+      );
+    }
+
     _extension = extension;
-    _regState = SipRegistrationState.registering;
+    _registrationState = SipRegistrationState.registering;
     notifyListeners();
 
-    final settings = UaSettings();
-    settings.webSocketUrl = _wsUrl;
-    settings.webSocketSettings = WebSocketSettings();
-    settings.uri = 'sip:$extension@$_sipDomain';
-    settings.authorizationUser = extension;
-    settings.password = password;
-    settings.displayName = extension;
-    settings.userAgent = 'Balatrix-Flutter-Softphone/1.0';
-    settings.dtmfMode = DtmfMode.RFC2833;
+    final registrationCompleter = Completer<void>();
+    _registrationCompleter = registrationCompleter;
 
-    _helper.addSipUaHelperListener(this);
-    await _helper.start(settings);
-  }
+    final settings = UaSettings()
+      ..transportType = TransportType.WS
+      ..webSocketUrl = _webSocketUrl
+      ..webSocketSettings = WebSocketSettings()
+      ..uri = 'sip:$extension@$_sipDomain'
+      ..authorizationUser = extension
+      ..password = password
+      ..displayName = extension
+      ..userAgent = 'Balatrix-Flutter-Softphone/1.0'
+      ..dtmfMode = DtmfMode.RFC2833
+      ..register = true;
 
-  /// Unregister and disconnect.
-  Future<void> unregister() async {
-    if (_activeCall != null) {
-      hangup();
-    }
-    _helper.stop();
-    _helper.removeSipUaHelperListener(this);
-    _extension = null;
-    _regState = SipRegistrationState.unregistered;
-    _activeCall = null;
-    notifyListeners();
-  }
-
-  // ── Call control ─────────────────────────────────────────────────────────
-
-  /// Make an outgoing call.
-  void call(String destination) {
-    if (!isRegistered) return;
-    final target = destination.contains('@')
-        ? destination
-        : 'sip:$destination@$_sipDomain';
-    _helper.call(target, voiceOnly: true);
-  }
-
-  /// Answer an incoming call.
-  void answer() {
-    final call = _activeCall?.call;
-    if (call == null) return;
-    call.answer(_helper.buildCallOptions());
-  }
-
-  /// Hang up / reject the active call.
-  void hangup() {
-    final call = _activeCall?.call;
-    if (call == null) return;
     try {
-      call.hangup({'status_code': 603});
-    } catch (_) {}
-  }
-
-  /// Toggle hold.
-  void toggleHold() {
-    final ac = _activeCall;
-    if (ac == null) return;
-    if (ac.isOnHold) {
-      ac.call.unhold();
-    } else {
-      ac.call.hold();
+      await Future.wait<void>([
+        _helper.start(settings),
+        registrationCompleter.future.timeout(_registrationTimeout),
+      ], eagerError: true);
+    } on TimeoutException {
+      _registrationState = SipRegistrationState.failed;
+      _helper.stop();
+      notifyListeners();
+      throw const SipRegistrationException(
+        'SIP registration timed out. Check your network and try again.',
+      );
+    } catch (_) {
+      _registrationState = SipRegistrationState.failed;
+      notifyListeners();
+      rethrow;
+    } finally {
+      if (identical(_registrationCompleter, registrationCompleter)) {
+        _registrationCompleter = null;
+      }
     }
   }
 
-  /// Toggle mute.
-  void toggleMute() {
-    final ac = _activeCall;
-    if (ac == null) return;
-    if (ac.isMuted) {
-      ac.call.unmute(true, false);
-      ac.isMuted = false;
-    } else {
-      ac.call.mute(true, false);
-      ac.isMuted = true;
-    }
+  Future<void> unregister() async {
+    final call = _activeCall?.call;
+    if (call != null) call.hangup();
+
+    _helper.stop();
+    _extension = null;
+    _activeCall = null;
+    _registrationState = SipRegistrationState.unregistered;
     notifyListeners();
   }
 
-  /// Send a DTMF digit.
+  Future<void> makeCall(String destination) async {
+    if (!isRegistered) {
+      throw const SipRegistrationException('Register before placing a call.');
+    }
+    if (destination.trim().isEmpty) {
+      throw const SipRegistrationException('Enter a number to call.');
+    }
+    await _requestMicrophonePermission();
+
+    final number = destination.trim();
+    final target = number.contains('@') ? number : 'sip:$number@$_sipDomain';
+    final started = await _helper.call(target, voiceOnly: true);
+    if (!started) {
+      throw const SipRegistrationException(
+        'The SIP connection is unavailable. Try registering again.',
+      );
+    }
+  }
+
+  Future<void> answerCall() async {
+    final call = _activeCall?.call;
+    if (call == null || !_activeCall!.isIncoming) {
+      throw const SipRegistrationException(
+        'There is no incoming call to answer.',
+      );
+    }
+    await _requestMicrophonePermission();
+    call.answer(_helper.buildCallOptions(true));
+  }
+
+  void hangupOrReject() {
+    _activeCall?.call.hangup({'status_code': 603});
+  }
+
+  void toggleMute(bool muted) {
+    final activeCall = _activeCall;
+    if (activeCall == null || activeCall.isMuted == muted) return;
+
+    if (muted) {
+      activeCall.call.mute(true, false);
+    } else {
+      activeCall.call.unmute(true, false);
+    }
+    activeCall.isMuted = muted;
+    notifyListeners();
+  }
+
+  void toggleHold() {
+    final activeCall = _activeCall;
+    if (activeCall == null) return;
+    if (activeCall.isRemoteHeld) return;
+    if (activeCall.isOnHold) {
+      activeCall.call.unhold();
+    } else {
+      activeCall.call.hold();
+    }
+  }
+
   void sendDtmf(String digit) {
     _activeCall?.call.sendDTMF(digit);
   }
 
-  // ── SipUaHelperListener callbacks ────────────────────────────────────────
+  Future<void> _requestMicrophonePermission() async {
+    final status = await Permission.microphone.request();
+    if (!status.isGranted) throw const MicrophonePermissionException();
+  }
 
   @override
   void registrationStateChanged(RegistrationState state) {
+    debugPrint('SIP registration state: ${state.state}');
     switch (state.state) {
       case RegistrationStateEnum.REGISTERED:
-        _regState = SipRegistrationState.registered;
-        break;
-      case RegistrationStateEnum.UNREGISTERED:
-        _regState = SipRegistrationState.unregistered;
+        _registrationState = SipRegistrationState.registered;
+        if (!(_registrationCompleter?.isCompleted ?? true)) {
+          _registrationCompleter!.complete();
+        }
         break;
       case RegistrationStateEnum.REGISTRATION_FAILED:
-        _regState = SipRegistrationState.failed;
+        _registrationState = SipRegistrationState.failed;
+        if (!(_registrationCompleter?.isCompleted ?? true)) {
+          _registrationCompleter!.completeError(
+            const SipRegistrationException('Invalid extension or password.'),
+          );
+        }
         break;
-      default:
-        _regState = SipRegistrationState.registering;
+      case RegistrationStateEnum.UNREGISTERED:
+        _registrationState = _extension == null
+            ? SipRegistrationState.unregistered
+            : SipRegistrationState.failed;
+        break;
+      case RegistrationStateEnum.NONE:
+        _registrationState = SipRegistrationState.registering;
+        break;
+      case null:
+        break;
     }
     notifyListeners();
   }
 
   @override
   void callStateChanged(Call call, CallState state) {
+    final isCurrentCall =
+        _activeCall == null ||
+        _activeCall!.call.id == call.id ||
+        identical(_activeCall!.call, call);
+
+    if (!isCurrentCall) return;
+
     switch (state.state) {
       case CallStateEnum.CALL_INITIATION:
       case CallStateEnum.PROGRESS:
       case CallStateEnum.CONNECTING:
-        if (_activeCall == null) {
-          _activeCall = ActiveCall(
-            call: call,
-            remoteIdentity: _cleanIdentity(call.remote_identity ?? ''),
-            isIncoming: false,
-          );
-        }
-        break;
-
       case CallStateEnum.ACCEPTED:
+      case CallStateEnum.CONFIRMED:
+        _activeCall ??= ActiveCall(
+          call: call,
+          remoteIdentity: _cleanIdentity(call.remote_identity ?? ''),
+          isIncoming: call.direction?.name.toUpperCase() == 'INCOMING',
+        );
+        break;
+      case CallStateEnum.HOLD:
         if (_activeCall != null) {
-          _activeCall = ActiveCall(
-            call: call,
-            remoteIdentity: _activeCall!.remoteIdentity,
-            isIncoming: _activeCall!.isIncoming,
-          );
+          final remote =
+              state.originator?.toString().contains('remote') ?? false;
+          _activeCall!.isRemoteHeld = remote;
+          _activeCall!.isOnHold = !remote;
         }
         break;
-
-      case CallStateEnum.HOLD:
-        if (_activeCall != null) _activeCall!.isOnHold = true;
-        break;
-
       case CallStateEnum.UNHOLD:
-        if (_activeCall != null) _activeCall!.isOnHold = false;
+        if (_activeCall != null) {
+          final remote =
+              state.originator?.toString().contains('remote') ?? false;
+          if (remote) {
+            _activeCall!.isRemoteHeld = false;
+          } else {
+            _activeCall!.isOnHold = false;
+          }
+        }
         break;
-
       case CallStateEnum.MUTED:
         if (_activeCall != null) _activeCall!.isMuted = true;
         break;
-
       case CallStateEnum.UNMUTED:
         if (_activeCall != null) _activeCall!.isMuted = false;
         break;
-
       case CallStateEnum.ENDED:
       case CallStateEnum.FAILED:
         _activeCall = null;
         break;
-
       default:
         break;
     }
@@ -207,26 +295,39 @@ class SipService with ChangeNotifier implements SipUaHelperListener {
 
   @override
   void onNewMessage(SIPMessageRequest msg) {}
+
   @override
   void onNewNotify(Notify ntf) {}
+
   @override
   void onNewReinvite(ReInvite event) {}
+
   @override
-  void transportStateChanged(TransportState state) {}
-
-  // ── Incoming call ─────────────────────────────────────────────────────────
-
-  /// Store an incoming INVITE so the UI can show a ringing dialog.
-  void handleIncomingCall(Call call) {
-    _activeCall = ActiveCall(
-      call: call,
-      remoteIdentity: _cleanIdentity(call.remote_identity ?? 'Unknown'),
-      isIncoming: true,
-    );
+  void transportStateChanged(TransportState state) {
+    switch (state.state) {
+      case TransportStateEnum.CONNECTING:
+      case TransportStateEnum.CONNECTED:
+        if (_registrationState != SipRegistrationState.registered) {
+          _registrationState = SipRegistrationState.registering;
+        }
+        break;
+      case TransportStateEnum.DISCONNECTED:
+        _registrationState = _extension == null
+            ? SipRegistrationState.unregistered
+            : SipRegistrationState.failed;
+        if (!(_registrationCompleter?.isCompleted ?? true)) {
+          _registrationCompleter!.completeError(
+            const SipRegistrationException(
+              'Could not connect to the SIP server.',
+            ),
+          );
+        }
+        break;
+      case TransportStateEnum.NONE:
+        break;
+    }
     notifyListeners();
   }
-
-  // ── Helpers ───────────────────────────────────────────────────────────────
 
   String _cleanIdentity(String raw) => raw
       .replaceAll(RegExp(r'sip:', caseSensitive: false), '')

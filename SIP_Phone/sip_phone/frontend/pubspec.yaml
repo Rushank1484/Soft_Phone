@@ -39,6 +39,11 @@ dependencies:
   http: ^1.6.0
   sip_ua: ^1.0.0
   flutter_webrtc: ^1.6.2+hotfix.3
+  permission_handler: 12.0.3
+  flutter_callkit_incoming: ^3.1.6
+  firebase_core: ^5.2.0
+  firebase_messaging: ^17.1.0
+  audioplayers: ^6.8.1
 
 dev_dependencies:
   flutter_test:

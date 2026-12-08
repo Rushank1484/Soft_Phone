@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sip_ua/sip_ua.dart';
 
 import 'api_service.dart';
@@ -56,8 +60,7 @@ class PhoneHomePage extends StatefulWidget {
   State<PhoneHomePage> createState() => _PhoneHomePageState();
 }
 
-class _PhoneHomePageState extends State<PhoneHomePage>
-    implements SipUaHelperListener {
+class _PhoneHomePageState extends State<PhoneHomePage> {
   // ── Controllers ──────────────────────────────────────────────────────────
   final _numberController = TextEditingController();
   final _searchController = TextEditingController();
@@ -70,6 +73,7 @@ class _PhoneHomePageState extends State<PhoneHomePage>
 
   // ── App state ─────────────────────────────────────────────────────────────
   bool _isWorkspaceOpen = false;
+  bool _isSigningIn = false;
   int _selectedTab = 0;
   String? _userExtension;
   String? _authToken;
@@ -79,6 +83,14 @@ class _PhoneHomePageState extends State<PhoneHomePage>
   SipRegistrationState _regState = SipRegistrationState.unregistered;
   ActiveCall? _activeCall;
   bool _showIncoming = false;
+  bool _speakerOn = false;
+  bool _showDtmfPad = false;
+  Timer? _callTimer;
+  DateTime? _callConnectedAt;
+  Duration _callDuration = Duration.zero;
+
+  static const _savedUsernameKey = 'sip_username';
+  static const _savedPasswordKey = 'sip_password';
 
   // ── Colors ───────────────────────────────────────────────────────────────
   static const Color foreground = Color(0xFF17232B);
@@ -94,6 +106,7 @@ class _PhoneHomePageState extends State<PhoneHomePage>
   void initState() {
     super.initState();
     _sipService.addListener(_onSipStateChanged);
+    _restoreSavedCredentials();
   }
 
   @override
@@ -102,16 +115,23 @@ class _PhoneHomePageState extends State<PhoneHomePage>
     _searchController.dispose();
     _loginExtCtrl.dispose();
     _loginPassCtrl.dispose();
+    _callTimer?.cancel();
     _sipService.removeListener(_onSipStateChanged);
-    _sipService.dispose();
     super.dispose();
   }
 
   void _onSipStateChanged() {
     if (!mounted) return;
+    final activeCall = _sipService.activeCall;
+    _syncCallTimer(activeCall);
+    if (activeCall == null && (_showDtmfPad || _speakerOn)) {
+      _showDtmfPad = false;
+      _speakerOn = false;
+      Helper.setSpeakerphoneOn(false);
+    }
     setState(() {
       _regState = _sipService.registrationState;
-      _activeCall = _sipService.activeCall;
+      _activeCall = activeCall;
       if (_activeCall != null && _activeCall!.isIncoming) {
         final cs = _activeCall!.call.state;
         _showIncoming =
@@ -122,24 +142,33 @@ class _PhoneHomePageState extends State<PhoneHomePage>
     });
   }
 
-  // ── SipUaHelperListener stubs ─────────────────────────────────────────────
-  @override
-  void registrationStateChanged(RegistrationState state) {}
-  @override
-  void callStateChanged(Call call, CallState state) {
-    if (state.state == CallStateEnum.CALL_INITIATION && _activeCall == null) {
-      _sipService.handleIncomingCall(call);
+  void _syncCallTimer(ActiveCall? call) {
+    if (call == null ||
+        call.call.state == CallStateEnum.ENDED ||
+        call.call.state == CallStateEnum.FAILED) {
+      _callTimer?.cancel();
+      _callTimer = null;
+      _callConnectedAt = null;
+      _callDuration = Duration.zero;
+      return;
+    }
+
+    if (call.call.state == CallStateEnum.CONFIRMED && _callTimer == null) {
+      _callConnectedAt = DateTime.now();
+      _callTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || _callConnectedAt == null) return;
+        setState(() {
+          _callDuration = DateTime.now().difference(_callConnectedAt!);
+        });
+      });
     }
   }
 
-  @override
-  void onNewMessage(SIPMessageRequest msg) {}
-  @override
-  void onNewNotify(Notify ntf) {}
-  @override
-  void onNewReinvite(ReInvite event) {}
-  @override
-  void transportStateChanged(TransportState state) {}
+  String get _formattedCallDuration {
+    final minutes = _callDuration.inMinutes.toString().padLeft(2, '0');
+    final seconds = (_callDuration.inSeconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
   void _addDigit(String digit) =>
@@ -160,7 +189,7 @@ class _PhoneHomePageState extends State<PhoneHomePage>
       case SipRegistrationState.failed:
         return 'Reg. failed';
       case SipRegistrationState.unregistered:
-        return 'Online';
+        return 'Offline';
     }
   }
 
@@ -173,7 +202,7 @@ class _PhoneHomePageState extends State<PhoneHomePage>
       case SipRegistrationState.failed:
         return danger;
       case SipRegistrationState.unregistered:
-        return mint;
+        return muted;
     }
   }
 
@@ -241,33 +270,84 @@ class _PhoneHomePageState extends State<PhoneHomePage>
     final ext = _loginExtCtrl.text.trim();
     final pass = _loginPassCtrl.text;
 
-    // 1. Local backend login (for call history)
-    try {
-      final user = await _api.login(extension: ext, password: pass);
-      if (!mounted) return;
-      setState(() {
-        _userExtension = user.extension;
-        _authToken = user.token;
-      });
-      await _loadRecentCalls(user.token);
-    } catch (_) {
-      if (mounted) setState(() => _userExtension = ext);
-    }
+    await _signIn(ext, pass);
+  }
 
-    // 2. SIP registration with Kamailio
+  Future<void> _restoreSavedCredentials() async {
+    final preferences = await SharedPreferences.getInstance();
+    final username = preferences.getString(_savedUsernameKey);
+    final password = preferences.getString(_savedPasswordKey);
+    if (username == null || password == null || !mounted) return;
+    await _signIn(username, password, automatic: true);
+  }
+
+  Future<void> _signIn(
+    String username,
+    String password, {
+    bool automatic = false,
+  }) async {
+    if (mounted) setState(() => _isSigningIn = true);
     try {
-      await _sipService.register(ext, pass);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('SIP error: $e')));
+      await _sipService.initAndLogin(username: username, password: password);
+      final preferences = await SharedPreferences.getInstance();
+      await preferences.setString(_savedUsernameKey, username);
+      await preferences.setString(_savedPasswordKey, password);
+      if (!mounted) return;
+      setState(() => _userExtension = username);
+
+      try {
+        final user = await _api.login(extension: username, password: password);
+        if (!mounted) return;
+        setState(() {
+          _authToken = user.token;
+          _userExtension = user.extension;
+        });
+        await _loadRecentCalls(user.token);
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'SIP registered; local call history is unavailable: $error',
+              ),
+            ),
+          );
+        }
       }
+    } catch (error) {
+      if (mounted) {
+        final message = automatic
+            ? 'Could not restore SIP registration. Sign in again.'
+            : error is SipRegistrationException &&
+                  error.message == 'Invalid extension or password.'
+            ? 'Invalid extension or password'
+            : 'SIP registration failed: $error';
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+      }
+    } finally {
+      if (mounted) setState(() => _isSigningIn = false);
     }
   }
 
   Future<void> _logOut() async {
     final token = _authToken;
-    if (token != null) await _api.logout(token);
+    if (token != null) {
+      try {
+        await _api.logout(token);
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Could not end the local API session: $error'),
+            ),
+          );
+        }
+      }
+    }
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.remove(_savedUsernameKey);
+    await preferences.remove(_savedPasswordKey);
     await _sipService.unregister();
     if (mounted) {
       setState(() {
@@ -280,10 +360,8 @@ class _PhoneHomePageState extends State<PhoneHomePage>
   }
 
   Future<void> _loadRecentCalls(String token) async {
-    try {
-      final calls = await _api.recentCalls(token);
-      if (mounted) setState(() => _serverRecentCalls = calls);
-    } catch (_) {}
+    final calls = await _api.recentCalls(token);
+    if (mounted) setState(() => _serverRecentCalls = calls);
   }
 
   // ── Call actions ──────────────────────────────────────────────────────────
@@ -307,20 +385,56 @@ class _PhoneHomePageState extends State<PhoneHomePage>
       );
       return;
     }
-    _sipService.call(destination);
+    try {
+      await _sipService.makeCall(destination);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.toString())));
+      }
+      return;
+    }
     if (_authToken != null) {
       try {
         await _api.recordCall(_authToken!, destination);
         await _loadRecentCalls(_authToken!);
-      } catch (_) {}
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not update call history: $error')),
+          );
+        }
+      }
     }
   }
 
-  void _hangup() => _sipService.hangup();
-  void _answer() => _sipService.answer();
-  void _rejectIncoming() => _sipService.hangup();
+  void _hangup() => _sipService.hangupOrReject();
+
+  Future<void> _answer() async {
+    try {
+      await _sipService.answerCall();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(error.toString())));
+      }
+    }
+  }
+
+  void _rejectIncoming() => _sipService.hangupOrReject();
+
   void _toggleHold() => _sipService.toggleHold();
-  void _toggleMute() => _sipService.toggleMute();
+
+  void _toggleMute() {
+    final activeCall = _activeCall;
+    if (activeCall != null) _sipService.toggleMute(!activeCall.isMuted);
+  }
+
+  Future<void> _toggleSpeaker() async {
+    setState(() => _speakerOn = !_speakerOn);
+    await Helper.setSpeakerphoneOn(_speakerOn);
+  }
+
   void _sendDtmf(String d) => _sipService.sendDtmf(d);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -357,14 +471,9 @@ class _PhoneHomePageState extends State<PhoneHomePage>
             ),
           ),
         ),
-        // Active call bar
-        if (_activeCall != null && !_showIncoming)
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            child: _buildActiveCallBar(),
-          ),
+        // Active call screen
+        if (_activeCall != null && !_showIncoming && !_activeCall!.isIncoming)
+          Positioned.fill(child: _buildActiveCallScreen()),
         // Incoming call overlay
         if (_showIncoming && _activeCall != null) _buildIncomingCallOverlay(),
       ],
@@ -451,9 +560,9 @@ class _PhoneHomePageState extends State<PhoneHomePage>
         const SizedBox(width: 10),
         if (_userExtension == null)
           FilledButton.icon(
-            onPressed: _showLoginDialog,
+            onPressed: _isSigningIn ? null : _showLoginDialog,
             icon: const Icon(Icons.login_rounded, size: 18),
-            label: const Text('Log in'),
+            label: Text(_isSigningIn ? 'Connecting…' : 'Log in'),
             style: FilledButton.styleFrom(
               backgroundColor: accent,
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
@@ -1059,70 +1168,276 @@ class _PhoneHomePageState extends State<PhoneHomePage>
     ),
   );
 
-  // ── Active call bar ────────────────────────────────────────────────────────
-  Widget _buildActiveCallBar() => Container(
-    margin: const EdgeInsets.all(16),
-    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-    decoration: BoxDecoration(
-      color: const Color(0xFF1B2D35),
-      borderRadius: BorderRadius.circular(20),
-      boxShadow: const [
-        BoxShadow(
-          color: Color(0x33000000),
-          blurRadius: 20,
-          offset: Offset(0, 8),
-        ),
-      ],
-    ),
-    child: Row(
-      children: [
-        const Icon(Icons.call_rounded, color: mint, size: 20),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                _activeCall?.remoteIdentity ?? '',
+  // ── Active call screen ────────────────────────────────────────────────────
+  Widget _buildActiveCallScreen() {
+    final activeCall = _activeCall!;
+    final status = activeCall.isRemoteHeld
+        ? 'Call held by caller'
+        : activeCall.isOnHold
+        ? 'On hold'
+        : activeCall.isMuted
+        ? 'Muted'
+        : _callConnectedAt == null
+        ? 'Calling…'
+        : _formattedCallDuration;
+
+    return Container(
+      color: const Color(0xFF101A20),
+      child: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.lock_outline,
+                    color: Color(0xFF93A6AF),
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'SIP Call',
+                      style: TextStyle(
+                        color: Color(0xFF93A6AF),
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Add contact',
+                    onPressed: () {},
+                    icon: const Icon(
+                      Icons.person_add_alt_1_outlined,
+                      color: Colors.white70,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Spacer(),
+            CircleAvatar(
+              radius: 52,
+              backgroundColor: const Color(0xFF284A56),
+              child: Text(
+                activeCall.remoteIdentity.isNotEmpty
+                    ? activeCall.remoteIdentity
+                          .substring(
+                            0,
+                            activeCall.remoteIdentity.length >= 2 ? 2 : 1,
+                          )
+                          .toUpperCase()
+                    : '?',
                 style: const TextStyle(
                   color: Colors.white,
+                  fontSize: 34,
                   fontWeight: FontWeight.w700,
-                  fontSize: 14,
                 ),
               ),
-              Text(
-                _activeCall?.isOnHold == true
-                    ? 'On hold'
-                    : _activeCall?.isMuted == true
-                    ? 'Muted'
-                    : 'In call',
-                style: const TextStyle(color: Color(0xFF8AAAB2), fontSize: 12),
+            ),
+            const SizedBox(height: 18),
+            Text(
+              activeCall.remoteIdentity,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 30,
+                fontWeight: FontWeight.w700,
               ),
-            ],
-          ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              status,
+              style: TextStyle(
+                color: activeCall.isOnHold || activeCall.isRemoteHeld
+                    ? const Color(0xFFFFC857)
+                    : const Color(0xFF9BB0B8),
+                fontSize: 16,
+              ),
+            ),
+            const Spacer(),
+            if (_showDtmfPad) _buildPhoneDtmfPad(),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
+              child: Column(
+                children: [
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 28,
+                    runSpacing: 18,
+                    children: [
+                      _phoneAction(
+                        activeCall.isMuted
+                            ? Icons.mic_rounded
+                            : Icons.mic_off_rounded,
+                        activeCall.isMuted ? 'Unmute' : 'Mute',
+                        activeCall.isMuted,
+                        _toggleMute,
+                      ),
+                      _phoneAction(
+                        _speakerOn
+                            ? Icons.volume_up_rounded
+                            : Icons.volume_down_rounded,
+                        'Speaker',
+                        _speakerOn,
+                        _toggleSpeaker,
+                      ),
+                      _phoneAction(
+                        Icons.dialpad_rounded,
+                        'Keypad',
+                        _showDtmfPad,
+                        () => setState(() => _showDtmfPad = !_showDtmfPad),
+                      ),
+                      _phoneAction(
+                        activeCall.isOnHold
+                            ? Icons.play_arrow_rounded
+                            : Icons.pause_rounded,
+                        activeCall.isRemoteHeld
+                            ? 'Held'
+                            : activeCall.isOnHold
+                            ? 'Resume'
+                            : 'Hold',
+                        activeCall.isOnHold || activeCall.isRemoteHeld,
+                        activeCall.isRemoteHeld ? () {} : _toggleHold,
+                      ),
+                      _phoneAction(Icons.add_rounded, 'Add call', false, () {}),
+                    ],
+                  ),
+                  const SizedBox(height: 30),
+                  GestureDetector(
+                    onTap: _hangup,
+                    child: Container(
+                      width: 72,
+                      height: 72,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFE35D57),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.call_end_rounded,
+                        color: Colors.white,
+                        size: 34,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'End',
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
-        _barButton(
-          _activeCall?.isMuted == true
-              ? Icons.mic_rounded
-              : Icons.mic_off_rounded,
-          _activeCall?.isMuted == true ? 'Unmute' : 'Mute',
-          const Color(0xFF7B4A9D),
-          _toggleMute,
+      ),
+    );
+  }
+
+  Widget _phoneAction(
+    IconData icon,
+    String label,
+    bool active,
+    VoidCallback onTap,
+  ) {
+    return SizedBox(
+      width: 68,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Column(
+          children: [
+            Container(
+              width: 58,
+              height: 58,
+              decoration: BoxDecoration(
+                color: active
+                    ? const Color(0xFF73C7A0)
+                    : const Color(0xFF263740),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: active
+                      ? const Color(0xFF73C7A0)
+                      : const Color(0xFF3A4B54),
+                ),
+              ),
+              child: Icon(
+                icon,
+                color: active ? const Color(0xFF102018) : Colors.white,
+                size: 25,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white70,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
         ),
-        const SizedBox(width: 8),
-        _barButton(
-          _activeCall?.isOnHold == true
-              ? Icons.play_arrow_rounded
-              : Icons.pause_rounded,
-          _activeCall?.isOnHold == true ? 'Unhold' : 'Hold',
-          const Color(0xFF4A7B9D),
-          _toggleHold,
-        ),
-        const SizedBox(width: 8),
-        _barButton(Icons.call_end_rounded, 'End', danger, _hangup),
-      ],
-    ),
-  );
+      ),
+    );
+  }
+
+  Widget _buildPhoneDtmfPad() {
+    const digits = [
+      ['1', '2', '3'],
+      ['4', '5', '6'],
+      ['7', '8', '9'],
+      ['*', '0', '#'],
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 54),
+      child: Column(
+        children: digits
+            .map(
+              (row) => Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: row
+                      .map(
+                        (digit) => SizedBox(
+                          width: 64,
+                          height: 48,
+                          child: OutlinedButton(
+                            onPressed: () => _sendDtmf(digit),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              side: const BorderSide(color: Color(0xFF3A4B54)),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(24),
+                              ),
+                            ),
+                            child: Text(
+                              digit,
+                              style: const TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ),
+            )
+            .toList(),
+      ),
+    );
+  }
 
   Widget _barButton(
     IconData icon,

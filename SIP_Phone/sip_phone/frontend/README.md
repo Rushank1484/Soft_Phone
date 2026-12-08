@@ -24,15 +24,37 @@ The backend stores data in memory for development. Restarting it clears users, s
 
 ## 2. Windows
 
-Requirements: Windows, Flutter, and Visual Studio with the Desktop development with C++ workload.
+Requirements: Windows, Flutter, Visual Studio with the Desktop development with C++ workload, and NuGet CLI.
+
+If NuGet is not installed, install it from PowerShell:
+
+```powershell
+winget install --id Microsoft.NuGet --exact
+```
+
+Restart PowerShell after installation so `nuget.exe` is available on `PATH`.
 
 ```powershell
 flutter run -d windows --dart-define=API_BASE_URL=http://127.0.0.1:8080/api
 ```
 
+Run this command from the `frontend` directory. A successful run builds the Windows app and prints Flutter run commands such as `r` for hot reload and `q` to quit.
+
+If you see this message, the build can download and use a cached NuGet copy; it is not itself a build error. Installing NuGet as above prevents the message on subsequent builds:
+
+```text
+Nuget.exe not found, trying to download or use cached version.
+```
+
+When the app starts, it may print SIP WebSocket connection activity. This is separate from the local backend. The configured WSS endpoint and SIP realm are `wss://125whitelable.balatrix.com:7443` and `125whitelable.balatrix.com`.
+
+Sign in with a valid SIP extension and password. Successful SIP credentials are saved locally for automatic registration on the next launch.
+
 ## 3. Android emulator
 
 Requirements: Android Studio, Android SDK, and an AVD.
+
+The current Flutter SDK sets the Android minimum to API 24, which exceeds the API 23 recommendation. The app declares Internet, microphone, audio-settings, and network-state permissions, and requests microphone access when you place or answer a call.
 
 1. Start an emulator in Android Studio, or run `flutter emulators`.
 2. Confirm Flutter sees it with `flutter devices`.

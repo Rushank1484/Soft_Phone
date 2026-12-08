@@ -7,26 +7,27 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:sip_phone/main.dart';
 
 void main() {
-  testWidgets('dialer starts a call', (WidgetTester tester) async {
+  testWidgets('dialer requires SIP sign-in before starting a call', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(const SipPhoneApp());
 
     expect(find.text('Softphone'), findsOneWidget);
-    await tester.scrollUntilVisible(find.text('Dial a number'), 200, scrollable: find.byType(Scrollable).first);
-    expect(find.text('Dial a number'), findsOneWidget);
-
+    await tester.ensureVisible(find.byType(TextField).first);
     await tester.enterText(find.byType(TextField).first, '123');
     await tester.pump();
 
     final callButton = find.text('Call');
-    await tester.scrollUntilVisible(callButton, 200, scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(callButton);
     await tester.tap(callButton);
     await tester.pump();
 
-    expect(find.text('Calling...'), findsOneWidget);
-    expect(find.text('End call'), findsOneWidget);
+    expect(find.text('Sign in before calling.'), findsOneWidget);
   });
 }
