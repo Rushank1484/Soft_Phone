@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "jssip": "^3.14.0",
+    "zustand": "^5.1.0"
+  }
+}

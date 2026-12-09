@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:sip_ua/sip_ua.dart';
 
@@ -43,6 +44,13 @@ class MicrophonePermissionException implements Exception {
 class SipService extends ChangeNotifier implements SipUaHelperListener {
   SipService._() {
     _helper.addSipUaHelperListener(this);
+    if (WebRTC.platformIsWindows) {
+      navigator.mediaDevices.ondevicechange = (_) {
+        if (_activeCall != null) {
+          _routeActiveCallAudio();
+        }
+      };
+    }
   }
 
   static final SipService _instance = SipService._();
@@ -168,6 +176,51 @@ class SipService extends ChangeNotifier implements SipUaHelperListener {
     call.answer(_helper.buildCallOptions(true));
   }
 
+  Future<void> setSpeakerOutput(bool enabled) async {
+    if (WebRTC.platformIsWindows) {
+      await _routeWindowsAudioOutput(preferSpeaker: enabled);
+    } else if (WebRTC.platformIsAndroid || WebRTC.platformIsIOS) {
+      await Helper.setSpeakerphoneOn(enabled);
+    }
+  }
+
+  Future<void> _routeCallAudio() async {
+    if (WebRTC.platformIsAndroid) {
+      await Helper.setSpeakerphoneOnButPreferBluetooth();
+    } else if (WebRTC.platformIsWindows) {
+      await _routeWindowsAudioOutput();
+    }
+  }
+
+  Future<void> _routeWindowsAudioOutput({bool preferSpeaker = false}) async {
+    final outputs = await Helper.audiooutputs;
+    if (outputs.isEmpty) {
+      throw const SipRegistrationException(
+        'No audio output devices are available. Check Windows sound settings.',
+      );
+    }
+
+    var selectedOutput = outputs.first;
+    if (preferSpeaker) {
+      for (final output in outputs) {
+        if (output.label.toLowerCase().contains('speaker')) {
+          selectedOutput = output;
+          break;
+        }
+      }
+    }
+    await Helper.selectAudioOutput(selectedOutput.deviceId);
+  }
+
+  void _routeActiveCallAudio() {
+    unawaited(
+      _routeCallAudio().catchError((Object error, StackTrace stackTrace) {
+        debugPrint('Could not route call audio: $error');
+        debugPrintStack(stackTrace: stackTrace);
+      }),
+    );
+  }
+
   void hangupOrReject() {
     _activeCall?.call.hangup({'status_code': 603});
   }
@@ -257,6 +310,9 @@ class SipService extends ChangeNotifier implements SipUaHelperListener {
           remoteIdentity: _cleanIdentity(call.remote_identity ?? ''),
           isIncoming: call.direction?.name.toUpperCase() == 'INCOMING',
         );
+        if (state.state == CallStateEnum.CONFIRMED) {
+          _routeActiveCallAudio();
+        }
         break;
       case CallStateEnum.HOLD:
         if (_activeCall != null) {

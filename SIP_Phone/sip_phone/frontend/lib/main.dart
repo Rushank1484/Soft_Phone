@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sip_ua/sip_ua.dart';
 
@@ -127,7 +126,15 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
     if (activeCall == null && (_showDtmfPad || _speakerOn)) {
       _showDtmfPad = false;
       _speakerOn = false;
-      Helper.setSpeakerphoneOn(false);
+      unawaited(
+        _sipService.setSpeakerOutput(false).catchError((
+          Object error,
+          StackTrace stackTrace,
+        ) {
+          debugPrint('Could not reset call audio output: $error');
+          debugPrintStack(stackTrace: stackTrace);
+        }),
+      );
     }
     setState(() {
       _regState = _sipService.registrationState;
@@ -183,7 +190,7 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
   String get _regLabel {
     switch (_regState) {
       case SipRegistrationState.registered:
-        return 'Registered';
+        return 'Online';
       case SipRegistrationState.registering:
         return 'Registering…';
       case SipRegistrationState.failed:
@@ -431,8 +438,17 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
   }
 
   Future<void> _toggleSpeaker() async {
-    setState(() => _speakerOn = !_speakerOn);
-    await Helper.setSpeakerphoneOn(_speakerOn);
+    final enabled = !_speakerOn;
+    try {
+      await _sipService.setSpeakerOutput(enabled);
+      if (mounted) setState(() => _speakerOn = enabled);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not change audio output: $error')),
+        );
+      }
+    }
   }
 
   void _sendDtmf(String d) => _sipService.sendDtmf(d);
@@ -472,7 +488,7 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
           ),
         ),
         // Active call screen
-        if (_activeCall != null && !_showIncoming && !_activeCall!.isIncoming)
+        if (_activeCall != null && !_showIncoming)
           Positioned.fill(child: _buildActiveCallScreen()),
         // Incoming call overlay
         if (_showIncoming && _activeCall != null) _buildIncomingCallOverlay(),
@@ -531,28 +547,6 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
           ),
         ),
         const Spacer(),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: const Color(0xFFEAF8F1),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.circle, size: 8, color: _regColor),
-              const SizedBox(width: 6),
-              Text(
-                _regLabel,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: _regColor,
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 14),
         IconButton(
           onPressed: () {},
           icon: const Icon(Icons.settings_outlined, color: muted),
@@ -857,39 +851,21 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
   );
 
   // ── Call panel ────────────────────────────────────────────────────────────
-  Widget _buildCallPanel() => LayoutBuilder(
-    builder: (ctx, constraints) {
-      final compactRow = constraints.maxWidth < 980;
-      final dialCard = Container(
-        padding: const EdgeInsets.all(22),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.75),
-          borderRadius: BorderRadius.circular(30),
-          border: Border.all(color: subtleBorder),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x0F0F172A),
-              blurRadius: 18,
-              offset: Offset(0, 8),
-            ),
-          ],
+  Widget _buildCallPanel() => Container(
+    padding: const EdgeInsets.all(22),
+    decoration: BoxDecoration(
+      color: Colors.white.withValues(alpha: 0.75),
+      borderRadius: BorderRadius.circular(30),
+      border: Border.all(color: subtleBorder),
+      boxShadow: const [
+        BoxShadow(
+          color: Color(0x0F0F172A),
+          blurRadius: 18,
+          offset: Offset(0, 8),
         ),
-        child: _buildDialPadBody(),
-      );
-      if (compactRow) {
-        return Column(
-          children: [dialCard, const SizedBox(height: 20), _buildQuickPanel()],
-        );
-      }
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(child: dialCard),
-          const SizedBox(width: 20),
-          SizedBox(width: 290, child: _buildQuickPanel()),
-        ],
-      );
-    },
+      ],
+    ),
+    child: _buildDialPadBody(),
   );
 
   Widget _buildDialPadBody() {
@@ -1171,223 +1147,397 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
   // ── Active call screen ────────────────────────────────────────────────────
   Widget _buildActiveCallScreen() {
     final activeCall = _activeCall!;
-    final status = activeCall.isRemoteHeld
+    final callStatus = activeCall.isRemoteHeld
         ? 'Call held by caller'
         : activeCall.isOnHold
         ? 'On hold'
         : activeCall.isMuted
-        ? 'Muted'
+        ? 'Microphone muted'
         : _callConnectedAt == null
-        ? 'Calling…'
-        : _formattedCallDuration;
+        ? 'Connecting'
+        : 'Connected';
 
     return Container(
-      color: const Color(0xFF101A20),
-      child: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-              child: Row(
-                children: [
-                  const Icon(
-                    Icons.lock_outline,
-                    color: Color(0xFF93A6AF),
-                    size: 18,
-                  ),
-                  const SizedBox(width: 8),
-                  const Expanded(
-                    child: Text(
-                      'SIP Call',
-                      style: TextStyle(
-                        color: Color(0xFF93A6AF),
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Add contact',
-                    onPressed: () {},
-                    icon: const Icon(
-                      Icons.person_add_alt_1_outlined,
-                      color: Colors.white70,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const Spacer(),
-            CircleAvatar(
-              radius: 52,
-              backgroundColor: const Color(0xFF284A56),
-              child: Text(
-                activeCall.remoteIdentity.isNotEmpty
-                    ? activeCall.remoteIdentity
-                          .substring(
-                            0,
-                            activeCall.remoteIdentity.length >= 2 ? 2 : 1,
-                          )
-                          .toUpperCase()
-                    : '?',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 34,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            const SizedBox(height: 18),
-            Text(
-              activeCall.remoteIdentity,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 30,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              status,
-              style: TextStyle(
-                color: activeCall.isOnHold || activeCall.isRemoteHeld
-                    ? const Color(0xFFFFC857)
-                    : const Color(0xFF9BB0B8),
-                fontSize: 16,
-              ),
-            ),
-            const Spacer(),
-            if (_showDtmfPad) _buildPhoneDtmfPad(),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
-              child: Column(
-                children: [
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: 28,
-                    runSpacing: 18,
-                    children: [
-                      _phoneAction(
-                        activeCall.isMuted
-                            ? Icons.mic_rounded
-                            : Icons.mic_off_rounded,
-                        activeCall.isMuted ? 'Unmute' : 'Mute',
-                        activeCall.isMuted,
-                        _toggleMute,
-                      ),
-                      _phoneAction(
-                        _speakerOn
-                            ? Icons.volume_up_rounded
-                            : Icons.volume_down_rounded,
-                        'Speaker',
-                        _speakerOn,
-                        _toggleSpeaker,
-                      ),
-                      _phoneAction(
-                        Icons.dialpad_rounded,
-                        'Keypad',
-                        _showDtmfPad,
-                        () => setState(() => _showDtmfPad = !_showDtmfPad),
-                      ),
-                      _phoneAction(
-                        activeCall.isOnHold
-                            ? Icons.play_arrow_rounded
-                            : Icons.pause_rounded,
-                        activeCall.isRemoteHeld
-                            ? 'Held'
-                            : activeCall.isOnHold
-                            ? 'Resume'
-                            : 'Hold',
-                        activeCall.isOnHold || activeCall.isRemoteHeld,
-                        activeCall.isRemoteHeld ? () {} : _toggleHold,
-                      ),
-                      _phoneAction(Icons.add_rounded, 'Add call', false, () {}),
-                    ],
-                  ),
-                  const SizedBox(height: 30),
-                  GestureDetector(
-                    onTap: _hangup,
-                    child: Container(
-                      width: 72,
-                      height: 72,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFFE35D57),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.call_end_rounded,
-                        color: Colors.white,
-                        size: 34,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'End',
-                    style: TextStyle(
-                      color: Colors.white70,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF020817), Color(0xFF07163A), Color(0xFF020714)],
         ),
+      ),
+      child: Stack(
+        clipBehavior: Clip.hardEdge,
+        children: [
+          Positioned(
+            top: -190,
+            left: -150,
+            child: _callAmbientGlow(
+              430,
+              const Color(0xFF0758FF).withValues(alpha: 0.32),
+            ),
+          ),
+          Positioned(
+            right: -180,
+            bottom: -240,
+            child: _callAmbientGlow(
+              500,
+              const Color(0xFF153FFF).withValues(alpha: 0.3),
+            ),
+          ),
+          SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final compact = constraints.maxWidth < 600;
+                final orbSize = (constraints.maxHeight * 0.29)
+                    .clamp(176.0, 236.0)
+                    .toDouble();
+
+                return Column(
+                  children: [
+                    Expanded(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 24,
+                          vertical: 18,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(height: compact ? 4 : 12),
+                            _buildCallOrb(orbSize),
+                            const SizedBox(height: 22),
+                            Text(
+                              _callConnectedAt == null
+                                  ? 'Calling…'
+                                  : _formattedCallDuration,
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: compact ? 34 : 40,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.4,
+                                height: 1.1,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              activeCall.remoteIdentity,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: const Color(0xFFA8B8D7),
+                                fontSize: compact ? 18 : 21,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.3,
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.06),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.08),
+                                ),
+                              ),
+                              child: Text(
+                                callStatus,
+                                style: TextStyle(
+                                  color:
+                                      activeCall.isOnHold ||
+                                          activeCall.isRemoteHeld
+                                      ? const Color(0xFFFFD166)
+                                      : const Color(0xFF8DA4C8),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            if (_showDtmfPad) ...[
+                              const SizedBox(height: 18),
+                              _buildPhoneDtmfPad(),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        20,
+                        8,
+                        20,
+                        compact ? 22 : 28,
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              _callControl(
+                                activeCall.isOnHold
+                                    ? Icons.play_arrow_rounded
+                                    : Icons.pause_rounded,
+                                activeCall.isRemoteHeld
+                                    ? 'Held'
+                                    : activeCall.isOnHold
+                                    ? 'Resume'
+                                    : 'Hold',
+                                activeCall.isOnHold || activeCall.isRemoteHeld,
+                                activeCall.isRemoteHeld ? () {} : _toggleHold,
+                              ),
+                              SizedBox(width: compact ? 46 : 64),
+                              _callControl(
+                                activeCall.isMuted
+                                    ? Icons.mic_rounded
+                                    : Icons.mic_off_rounded,
+                                activeCall.isMuted ? 'Unmute' : 'Mute',
+                                activeCall.isMuted,
+                                _toggleMute,
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 18),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              _callUtilityButton(
+                                _speakerOn
+                                    ? Icons.volume_up_rounded
+                                    : Icons.volume_down_rounded,
+                                'Speaker',
+                                _speakerOn,
+                                _toggleSpeaker,
+                              ),
+                              const SizedBox(width: 12),
+                              _callUtilityButton(
+                                Icons.dialpad_rounded,
+                                _showDtmfPad ? 'Hide keypad' : 'Keypad',
+                                _showDtmfPad,
+                                () => setState(
+                                  () => _showDtmfPad = !_showDtmfPad,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 22),
+                          GestureDetector(
+                            onTap: _hangup,
+                            child: Container(
+                              width: 66,
+                              height: 66,
+                              decoration: BoxDecoration(
+                                gradient: const LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    Color(0xFFFF5269),
+                                    Color(0xFFD91E42),
+                                  ],
+                                ),
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: const Color(0xFFFF244D)
+                                        .withValues(alpha: 0.32),
+                                    blurRadius: 28,
+                                    spreadRadius: 1,
+                                    offset: const Offset(0, 10),
+                                  ),
+                                ],
+                              ),
+                              child: const Icon(
+                                Icons.call_end_rounded,
+                                color: Colors.white,
+                                size: 31,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'End Call',
+                            style: TextStyle(
+                              color: Color(0xFFD5DCEF),
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.2,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _phoneAction(
+  Widget _callAmbientGlow(double size, Color color) => Container(
+    width: size,
+    height: size,
+    decoration: BoxDecoration(
+      shape: BoxShape.circle,
+      gradient: RadialGradient(colors: [color, color.withValues(alpha: 0)]),
+    ),
+  );
+
+  Widget _buildCallOrb(double size) => SizedBox(
+    width: size,
+    height: size,
+    child: Stack(
+      alignment: Alignment.center,
+      children: [
+        Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: const Color(0xFF226DFF).withValues(alpha: 0.22),
+              width: 1.2,
+            ),
+          ),
+        ),
+        Container(
+          width: size * 0.78,
+          height: size * 0.78,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: const Color(0xFF477EFF).withValues(alpha: 0.36),
+              width: 1.4,
+            ),
+          ),
+        ),
+        Container(
+          width: size * 0.62,
+          height: size * 0.62,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF102E73), Color(0xFF291B75)],
+            ),
+            border: Border.all(color: const Color(0xFF648EFF), width: 2),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFF176BFF).withValues(alpha: 0.4),
+                blurRadius: 28,
+                spreadRadius: 3,
+              ),
+              BoxShadow(
+                color: const Color(0xFF854BFF).withValues(alpha: 0.27),
+                blurRadius: 42,
+                spreadRadius: 5,
+              ),
+            ],
+          ),
+          child: const Icon(
+            Icons.call_rounded,
+            color: Color(0xFFF2F6FF),
+            size: 52,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _callControl(
     IconData icon,
     String label,
     bool active,
     VoidCallback onTap,
-  ) {
-    return SizedBox(
-      width: 68,
-      child: GestureDetector(
-        onTap: onTap,
-        behavior: HitTestBehavior.opaque,
-        child: Column(
-          children: [
-            Container(
-              width: 58,
-              height: 58,
-              decoration: BoxDecoration(
+  ) => SizedBox(
+    width: 76,
+    child: GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Column(
+        children: [
+          Container(
+            width: 68,
+            height: 68,
+            decoration: BoxDecoration(
+              color: active ? const Color(0xFF173B70) : const Color(0xFF0B1935),
+              shape: BoxShape.circle,
+              border: Border.all(
                 color: active
-                    ? const Color(0xFF73C7A0)
-                    : const Color(0xFF263740),
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: active
-                      ? const Color(0xFF73C7A0)
-                      : const Color(0xFF3A4B54),
+                    ? const Color(0xFF477EFF).withValues(alpha: 0.85)
+                    : const Color(0xFF29416A),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF0A4EFF).withValues(alpha: 0.16),
+                  blurRadius: 18,
+                  offset: const Offset(0, 8),
                 ),
-              ),
-              child: Icon(
-                icon,
-                color: active ? const Color(0xFF102018) : Colors.white,
-                size: 25,
-              ),
+              ],
             ),
-            const SizedBox(height: 8),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Colors.white70,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
+            child: Icon(icon, color: const Color(0xFFEAF1FF), size: 28),
+          ),
+          const SizedBox(height: 9),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: Color(0xFFE0E7F5),
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
             ),
-          ],
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _callUtilityButton(
+    IconData icon,
+    String label,
+    bool active,
+    VoidCallback onTap,
+  ) => InkWell(
+    onTap: onTap,
+    borderRadius: BorderRadius.circular(999),
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: active
+            ? const Color(0xFF142E58)
+            : Colors.white.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: active
+              ? const Color(0xFF477EFF).withValues(alpha: 0.75)
+              : Colors.white.withValues(alpha: 0.1),
         ),
       ),
-    );
-  }
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: const Color(0xFFDCE7FF), size: 18),
+          const SizedBox(width: 8),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFFDCE7FF),
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 
   Widget _buildPhoneDtmfPad() {
     const digits = [
@@ -1438,123 +1588,6 @@ class _PhoneHomePageState extends State<PhoneHomePage> {
       ),
     );
   }
-
-  Widget _barButton(
-    IconData icon,
-    String tooltip,
-    Color color,
-    VoidCallback onTap,
-  ) => Tooltip(
-    message: tooltip,
-    child: InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.15),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Icon(icon, color: color, size: 20),
-      ),
-    ),
-  );
-
-  // ── Quick panel ───────────────────────────────────────────────────────────
-  Widget _buildQuickPanel() => Container(
-    padding: const EdgeInsets.all(20),
-    decoration: BoxDecoration(
-      color: Colors.white.withValues(alpha: 0.75),
-      borderRadius: BorderRadius.circular(28),
-      border: Border.all(color: subtleBorder),
-      boxShadow: const [
-        BoxShadow(
-          color: Color(0x0F0F172A),
-          blurRadius: 18,
-          offset: Offset(0, 8),
-        ),
-      ],
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Quick actions',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-            color: foreground,
-          ),
-        ),
-        const SizedBox(height: 16),
-        _miniAction(Icons.voicemail_rounded, 'Voicemail', '03 new'),
-        const SizedBox(height: 12),
-        _miniAction(Icons.groups_rounded, 'Team', '8 online'),
-        const SizedBox(height: 12),
-        _miniAction(Icons.schedule_rounded, 'Availability', 'Ready'),
-        const SizedBox(height: 18),
-        const Divider(color: Color(0xFFE8E3DE)),
-        const SizedBox(height: 18),
-        const Text(
-          'SIP Status',
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-            color: muted,
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Icon(Icons.circle, size: 10, color: _regColor),
-            const SizedBox(width: 8),
-            Text(
-              _regLabel,
-              style: TextStyle(color: _regColor, fontWeight: FontWeight.w600),
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
-
-  Widget _miniAction(IconData icon, String title, String desc) => Container(
-    padding: const EdgeInsets.all(12),
-    decoration: BoxDecoration(
-      color: const Color(0xFFF7F7F4),
-      borderRadius: BorderRadius.circular(18),
-      border: Border.all(color: const Color(0xFFEAE5DF)),
-    ),
-    child: Row(
-      children: [
-        Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: accentSoft,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Icon(icon, color: accent, size: 18),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  color: foreground,
-                ),
-              ),
-              Text(desc, style: const TextStyle(fontSize: 12, color: muted)),
-            ],
-          ),
-        ),
-      ],
-    ),
-  );
 
   // ── Contacts panel ────────────────────────────────────────────────────────
   Widget _buildContactsPanel() => Container(
